@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from pathlib import Path
+
+
+# Price-stream status tokens only. Anything else, including a credential, is dropped.
+_SPOT_REASON = re.compile(r"polybolt_[a-z0-9_]{1,48}")
 
 
 FILL_KEYS = (
@@ -36,6 +41,7 @@ HEARTBEAT_KEYS = (
     "halt_reason",
     "has_spot",
     "has_open",
+    "spot_reason",
     "has_sigma",
     "fee_rate",
     "fee_exponent",
@@ -155,7 +161,9 @@ class Journal:
         return rows
 
     def heartbeat(self, record: dict) -> None:
-        self._write("heartbeat.jsonl", HEARTBEAT_KEYS, record)
+        safe = dict(record)
+        safe["spot_reason"] = _public_spot_reason(safe.get("spot_reason", ""))
+        self._write("heartbeat.jsonl", HEARTBEAT_KEYS, safe)
 
     def daily(self, record: dict) -> None:
         self._write("daily-summary.jsonl", SUMMARY_KEYS, record)
@@ -170,3 +178,11 @@ class Journal:
         with self._lock:
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
+
+
+def _public_spot_reason(value: object) -> str:
+    if value == "":
+        return ""
+    if isinstance(value, str) and _SPOT_REASON.fullmatch(value):
+        return value
+    return ""

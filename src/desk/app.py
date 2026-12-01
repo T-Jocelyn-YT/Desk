@@ -389,6 +389,7 @@ class DeskApp:
         has_open = False
         if session is not None:
             has_open = self._open_price(session.market) is not None
+        spot_reason = self.twap.stream_reason()
         self.journal.heartbeat(
             {
                 "type": "heartbeat",
@@ -401,6 +402,7 @@ class DeskApp:
                 "halt_reason": self.risk.halt_reason or "",
                 "has_spot": self.twap.spot() is not None,
                 "has_open": has_open,
+                "spot_reason": spot_reason,
                 "has_sigma": session is not None and session.volatility.sigma is not None,
                 "fee_rate": fee_rate,
                 "fee_exponent": fee_exponent,
@@ -408,7 +410,10 @@ class DeskApp:
                 "sigma_windows": sigma_windows,
             }
         )
-        print(f"heartbeat paper {market} cash {format(self.risk.cash, 'f')}", flush=True)
+        line = f"heartbeat paper {market} cash {format(self.risk.cash, 'f')}"
+        if spot_reason:
+            line = f"{line} {spot_reason}"
+        print(line, flush=True)
 
     def _log_startup(self, now: datetime) -> None:
         session = self.session
