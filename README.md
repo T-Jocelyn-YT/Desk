@@ -14,7 +14,16 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Copy `.env.example` if you want the placeholders in the environment. The file has `MODE=paper` and log paths. It has no credential fields. The process never reads a private key, seed phrase, or API secret, and paper mode runs without one.
+Copy `.env.example` if you want the placeholders in the environment. The file has `MODE=paper` and log paths. It has no credential fields and no secret values. The process never reads a private key or seed phrase, and it never derives API credentials from one. Paper mode does not place live orders.
+
+The Chainlink price stream reads four environment variables when they are set. Set the names below in the environment on the machine that runs the desk. Do not put the values in this repository:
+
+- `DESK_CLOB_API_KEY`
+- `DESK_CLOB_SECRET`
+- `DESK_CLOB_PASSPHRASE`
+- `DESK_CHAINLINK_API_KEY`
+
+If any of the four is missing, or the socket rejects the login, paper mode still runs and does not place. The heartbeat then has `has_spot` false and `spot_reason` `polybolt_credentials_missing` or `polybolt_auth_failed`.
 
 ## Tests
 
@@ -41,21 +50,21 @@ On startup the process:
 1. Stops immediately when a `FREEZE` file is present (path override: `DESK_FREEZE_FILE`). Exit code 3. A daily summary is written first.
 2. Calls `https://polymarket.com/api/geoblock`. If `blocked` is true, or the check does not return a usable `blocked: false`, the process refuses to run. Exit code 2. The detected IP is not printed or logged.
 3. Loads the current 15-minute ETH up/down event from Gamma (rules text, `cryptoMarketConfig`, `feeSchedule`, `orderMinSize`, `eventMetadata`) and the CLOB market (`fd`, `mos`) plus the order book minimum from `py-clob-client`.
-4. Subscribes to the public RTDS socket `wss://ws-live-data.polymarket.com`, topic `crypto_prices_twap_sixty`, symbol `eth/usd`. Fair odds use `full_accuracy_value` (E18 integer string). The socket is public. This build does not use the credentialed PolyBolt socket. The socket reader already reconnects on its own.
+4. Connects to PolyBolt at `wss://ws-live-v2.polymarket.com/ws`. On the open socket it sends `op: auth` with the CLOB API credentials and the Chainlink API key from the environment, waits for `op: authed`, then subscribes to channel `price.crypto.twap` with filter `{"symbol":"ethusd","window_seconds":60,"provider":"chainlink"}`. Fair odds use `full_accuracy_value`, a decimal string. The float `value` is not used when that string is present, and the old E18 scaling is not applied. Ticks are used only when `source` is `chainlink` and the symbol is `ethusd`. The client does not send a text `PING`. The server sends WebSocket pings and the client library answers pongs. After a drop the reader reconnects, authenticates again, and resubscribes.
 
-Gamma, CLOB, geoblock, and order-book reads retry a dropped SSL connection or a URL disconnect. The policy is three attempts, with 0.2s and then 0.5s between them. An HTTP response (including 4xx and 5xx), a certificate failure, a geoblock refusal, a `FREEZE` file, and a request to run live mode are not retried. If the attempts are used up on a Gamma, CLOB, or order-book read, the process prints the error class and exits 6. A geoblock check that still fails is a refusal, exit 2. Neither path prints a traceback, a URL, or an address. The public RTDS loop is unchanged.
+Gamma, CLOB, geoblock, and order-book reads retry a dropped SSL connection or a URL disconnect. The policy is three attempts, with 0.2s and then 0.5s between them. An HTTP response (including 4xx and 5xx), a certificate failure, a geoblock refusal, a `FREEZE` file, and a request to run live mode are not retried. If the attempts are used up on a Gamma, CLOB, or order-book read, the process prints the error class and exits 6. A geoblock check that still fails is a refusal, exit 2. Neither path prints a traceback, a URL, or an address. The PolyBolt loop is separate from that HTTP retry. It reconnects on its own: a drain waits a random 0 to 10 seconds, a slow consumer or an abnormal close backs off up to 30 seconds, and a failed login or a policy close stays paper without another attempt. Every reconnect authenticates again and resubscribes. Reconnect lines do not include credential values.
 
 Logs (directory override: `DESK_LOG_DIR`, default `logs/`):
 
 | File | Contents |
 | --- | --- |
 | `fills.jsonl` | Every paper fill, then a settlement line when that window resolves |
-| `heartbeat.jsonl` | One line at start and every 60 seconds. `cash` and `realized_pnl` are verified readings |
+| `heartbeat.jsonl` | One line at start and every 60 seconds. `cash` and `realized_pnl` are verified readings. `has_spot` is false and `spot_reason` names the price-stream problem when the Chainlink TWAP is missing |
 | `morning-cash.jsonl` | Locked morning cash and daily stop for each UTC day. The first line for a date wins |
 | `daily-summary.jsonl` | UTC day roll, shutdown, and FREEZE |
 | `startup.jsonl` | Fee formula and minimum size read at startup |
 
-A settlement line is appended to `fills.jsonl` when a bought window resolves. It records the outcome (`Up` or `Down`), the open and final prices the desk settled on, and that fill's realized P&L after fees. Up wins when the final price is greater than or equal to the open, including a tie. The final price is Gamma `finalPrice` when that official print is already present, otherwise the first public 60-second TWAP tick in the 5 seconds at the window end. The open is the same price used for fair odds. The line is not written before those prices exist.
+A settlement line is appended to `fills.jsonl` when a bought window resolves. It records the outcome (`Up` or `Down`), the open and final prices the desk settled on, and that fill's realized P&L after fees. Up wins when the final price is greater than or equal to the open, including a tie. The final price is Gamma `finalPrice` when that official print is already present, otherwise the first Chainlink 60-second TWAP tick in the 5 seconds at the window end. The open is the same price used for fair odds. The line is not written before those prices exist.
 
 Ctrl-C writes the daily summary and exits.
 
@@ -108,13 +117,13 @@ Watcher v1, settlement on the Chainlink ETH/USD 60-second TWAP. Up when the TWAP
 P(Up) = Φ( [ln(S_t / S_0) − ½ σ² τ] / (σ √τ) )
 ```
 
-`S_t` is the latest public TWAP tick. `τ` is seconds remaining / 900. Drift is zero. `σ` is the sample standard deviation of official 15-minute log returns `ln(finalPrice / priceToBeat)` from the last 16 settled windows. The last 95 windows are computed as a check and are not used for the quote. Down is `1 − P(Up)`.
+`S_t` is the latest Chainlink 60-second TWAP tick from PolyBolt. `τ` is seconds remaining / 900. Drift is zero. `σ` is the sample standard deviation of official 15-minute log returns `ln(finalPrice / priceToBeat)` from the last 16 settled windows. The last 95 windows are computed as a check and are not used for the quote. Down is `1 − P(Up)`.
 
 `S_0` is chosen in this order, and the loop does not wait:
 
 1. Gamma `eventMetadata.priceToBeat` on the current window
 2. Gamma `eventMetadata.finalPrice` on the previous window
-3. The first public TWAP tick in the 5 seconds at the window boundary
+3. The first Chainlink 60-second TWAP tick in the 5 seconds at the window boundary
 
 If none of those is available yet, there is no fair price and the desk does not buy. A mid-window tick updates `S_t` only. It is not treated as the open.
 
